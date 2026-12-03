@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, or_, extract
 from sqlalchemy.orm import Session, aliased, sessionmaker
 
 from auth import (
@@ -45,6 +45,19 @@ MODALIDADES_VALIDAS = {"CASA", "OFICINA"}
 ROLES_VALIDOS = {"ADMIN", "LIDER", "USUARIO"}
 LUNES = 0  # date.weekday(): lunes = 0
 MIN_PASSWORD = 12  # Mínimo recomendado por OWASP
+
+# Capacidad máxima de personas en CASA por día.
+# Si no se configura, no existe límite.
+_limite_personas = os.getenv("PERSONAS_POR_DIA")
+
+PERSONAS_POR_DIA = (
+    int(_limite_personas)
+    if _limite_personas
+    else None
+)
+
+if PERSONAS_POR_DIA is not None and PERSONAS_POR_DIA < 1:
+    raise RuntimeError("PERSONAS_POR_DIA debe ser un número mayor que cero.")
 
 # Límite de intentos de login (en memoria: con varios workers usa Redis)
 LOGIN_MAX_INTENTOS = 5
@@ -85,7 +98,7 @@ API del **sistema de asistencia híbrida**: programación de días en CASA u OFI
 restricciones entre compañeros, festivos de Colombia y cierres de oficina.
 
 **Reglas principales**
-- Los lunes todos van a la oficina.
+ Los lunes van a la oficina por defecto; se pueden editar a CASA manualmente.
 - No se programa en fines de semana, festivos ni cierres de oficina.
 - Dos usuarios con restricción no pueden estar en CASA el mismo día.
 """
@@ -109,10 +122,13 @@ if not produccion:
 
 app.add_middleware(
     CORSMiddleware,
+    allow_origins=origenes_permitidos,
+    allow_origin_regex=(
+        opciones_cors.get("allow_origin_regex")
+    ),
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
-    **opciones_cors,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(cronograma_router)
@@ -120,6 +136,9 @@ app.include_router(reemplazos_router)
 app.include_router(gestiones_router)
 app.include_router(marcaciones_router)
 app.include_router(auth_router)
+
+from horario_semanal import router as horario_semanal_router
+app.include_router(horario_semanal_router)
 
 Base.metadata.create_all(bind=engine)
 SessionLocal = sessionmaker(bind=engine)
@@ -689,9 +708,7 @@ def validar_asistencia(
             detail="No se pueden registrar asistencias en festivos o cierres de oficina.",
         )
 
-    # Los lunes todos van a la oficina
-    if fecha.weekday() == LUNES and modalidad == "CASA":
-        raise HTTPException(status_code=400, detail="Los lunes todos deben estar en OFICINA.")
+    
 
     # Sin duplicados para el mismo usuario y fecha
     consulta = db.query(Asistencia.id).filter(
@@ -982,6 +999,170 @@ def listar_asistencias(
 ):
     """Sin parámetros devuelve todo (como antes); con desde/hasta/usuario_id filtra."""
     return asistencias_con_nombre(db, desde, hasta, usuario_id)
+
+
+@app.post("/generar-usuario-mes", tags=["Asistencias"])
+def generar_usuario_mes(
+    usuario_id: int,
+    mes: int,
+    anio: int,
+    dias_casa: int,
+    actor_id: int,
+    db: Session = Depends(get_db)
+):
+    validar_anio_mes(anio, mes)
+
+    if dias_casa < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Los días en casa no pueden ser negativos."
+        )
+
+    usuario = obtener_usuario_activo(db, usuario_id)
+
+    inicio = date(anio, mes, 1)
+    fin = date(anio, mes, monthrange(anio, mes)[1])
+
+    # Evitar generar dos veces el mismo mes para el usuario
+    existe = db.query(Asistencia.id).filter(
+        Asistencia.usuario_id == usuario_id,
+        Asistencia.fecha >= inicio,
+        Asistencia.fecha <= fin
+    ).first()
+
+    if existe:
+        raise HTTPException(
+            status_code=400,
+            detail="El usuario ya tiene asistencias generadas para este mes."
+        )
+
+    # Consultar festivos y cierres
+    festivos = {
+        fecha for (fecha,) in db.query(Festivo.fecha).filter(
+            Festivo.fecha >= inicio,
+            Festivo.fecha <= fin
+        ).all()
+    }
+
+    cierres = cierres_en_rango(db, inicio, fin)
+
+    # Obtener usuarios con restricciones
+    relacionados = usuarios_restringidos(db, usuario_id)
+
+    # Contar personas que ya están en CASA por día
+    asistencias_mes = db.query(
+        Asistencia.fecha,
+        func.count(Asistencia.id)
+    ).filter(
+        Asistencia.fecha >= inicio,
+        Asistencia.fecha <= fin,
+        Asistencia.modalidad == "CASA"
+    ).group_by(Asistencia.fecha).all()
+
+    conteo_casa = {
+        fecha: total for fecha, total in asistencias_mes
+    }
+
+    # Días en CASA de usuarios relacionados
+    dias_casa_relacionados = set()
+
+    if relacionados:
+        dias_casa_relacionados = {
+            fecha for (fecha,) in db.query(Asistencia.fecha).filter(
+                Asistencia.usuario_id.in_(relacionados),
+                Asistencia.fecha >= inicio,
+                Asistencia.fecha <= fin,
+                Asistencia.modalidad == "CASA"
+            ).all()
+        }
+
+    # Obtener días hábiles válidos
+    dias_habiles = []
+
+    for numero in range(1, fin.day + 1):
+        fecha = date(anio, mes, numero)
+
+        if fecha.weekday() >= 5:
+            continue
+
+        if fecha in festivos:
+            continue
+
+        if en_cierre(cierres, fecha):
+            continue
+
+        dias_habiles.append(fecha)
+
+    # Los lunes siempre son OFICINA
+    candidatos = []
+
+    for fecha in dias_habiles:
+
+        if fecha.weekday() == LUNES:
+            continue
+
+        # Revisar restricciones entre usuarios
+        if fecha in dias_casa_relacionados:
+            continue
+
+        # Revisar capacidad máxima
+        usados = conteo_casa.get(fecha, 0)
+
+        if PERSONAS_POR_DIA is not None:
+            if usados >= PERSONAS_POR_DIA:
+                continue
+
+        candidatos.append(fecha)
+
+    # Seleccionar los días solicitados
+    dias_asignados = set(candidatos[:dias_casa])
+
+    advertencias = []
+
+    if len(dias_asignados) < dias_casa:
+        advertencias.append(
+            f"Solo fue posible asignar {len(dias_asignados)} "
+            f"de {dias_casa} días solicitados en CASA."
+        )
+
+    # Crear registros de todo el mes
+    registros = []
+
+    for fecha in dias_habiles:
+
+        modalidad = (
+            "CASA" if fecha in dias_asignados else "OFICINA"
+        )
+
+        registros.append(
+            Asistencia(
+                usuario_id=usuario_id,
+                fecha=fecha,
+                modalidad=modalidad
+            )
+        )
+
+    try:
+        db.add_all(registros)
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Error al guardar las asistencias del usuario."
+        )
+
+    return {
+        "mensaje": "Cronograma generado correctamente.",
+        "usuario": usuario.nombre,
+        "mes": mes,
+        "anio": anio,
+        "registros_creados": len(registros),
+        "dias_casa_asignados": len(dias_asignados),
+        "dias_oficina": len(registros) - len(dias_asignados),
+        "advertencias": advertencias
+    }
 
 
 @app.get("/calendario", tags=["Calendario"])

@@ -358,7 +358,7 @@ const estilos = `
   --casa: #0f9d7a;
   --oficina: #3b5bdb;
   --festivo: #e11d48;
-  --finde: #f1f5f9;
+  --finde: #d83ab6;
   --lunes: #fff7e0;
   --hoy: #f59e0b;
 

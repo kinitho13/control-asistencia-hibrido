@@ -112,9 +112,7 @@ def validar_cambio_asistencia(
         db, solicitud.fecha
     ):
         raise HTTPException(status_code=400, detail="La fecha es festivo o la oficina está cerrada.")
-    if solicitud.fecha.weekday() == 0 and solicitud.modalidad == "CASA":
-        raise HTTPException(status_code=400, detail="Los lunes todos deben estar en OFICINA.")
-
+    
     existente = (
         db.query(Asistencia)
         .filter(

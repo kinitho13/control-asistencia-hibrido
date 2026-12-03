@@ -1,13 +1,16 @@
 """
 POST /cronograma/generar-mes-v2
+PUT  /cronograma/asistencia
 
-Genera el cronograma CASA/OFICINA de un mes para TODOS los usuarios.
+Genera el cronograma CASA/OFICINA de un mes para TODOS los usuarios y permite
+editar el día de una persona validando las mismas reglas.
 
 Estructura:
   - Configuración .................. constantes que gobiernan las reglas
   - Estado ......................... foto en memoria del mes (sin tocar la BD)
   - Algoritmo (funciones puras) .... planificar_semana / construir_cronograma
-  - Endpoint ....................... lee la BD, ejecuta el algoritmo, inserta
+  - Endpoint de generación ......... lee la BD, ejecuta el algoritmo, inserta
+  - Endpoint de edición ............ cambia un día puntual (permite CASA en lunes)
 """
 
 import calendar
@@ -19,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from itertools import combinations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -52,8 +55,10 @@ def get_db():
 # Configuración
 # ---------------------------------------------------------------------------
 LUNES = 0
+# Valores por defecto: el frontend puede sobrescribirlos con los parámetros
+# `dias_casa` y `personas_por_dia`. Si no se envían, todo funciona como antes.
 CASA_POR_SEMANA = 1        # regla 5: días CASA por semana de cada persona con derecho a casa
-MAX_CASA_POR_DIA = 1       # regla 7: máximo de personas en CASA el mismo día (antes 2)
+MAX_CASA_POR_DIA = 1       # regla 7: máximo de personas en CASA el mismo día
 MIN_EN_OFICINA = 1         # regla 8: siempre queda al menos 1 persona en OFICINA
 HISTORIAL_SEMANAS = 4      # semanas hacia atrás que se miran para rotar días
 
@@ -62,6 +67,7 @@ LIMITE_NODOS = 20_000      # tope de búsqueda (protege el tiempo de respuesta)
 
 PESO_DIA_REPETIDO = 3.0    # penaliza repetir el mismo día de la semana (reglas 11 y 12)
 PESO_PATRON_REPETIDO = 10.0  # penaliza repetir exactamente el patrón de la semana anterior
+PESO_DIAS_CONSECUTIVOS = 4.0  # penaliza (sin prohibir) tener dos días CASA seguidos en la semana
 RUIDO = 2.0                # aleatoriedad al ordenar candidatos (regla 10)
 
 # Solo estas personas rotan días en casa; el resto siempre va a OFICINA.
@@ -85,6 +91,25 @@ def _primer_nombre(nombre: str) -> str:
     return partes[0] if partes else ""
 
 
+def _elegibles_casa(usuarios) -> tuple[set[int], list[str]]:
+    """Quiénes rotan días en casa (el resto siempre OFICINA) y avisos de configuración."""
+    por_primer_nombre = defaultdict(list)
+    for u in usuarios:
+        por_primer_nombre[_primer_nombre(u.nombre)].append(u.id)
+    elegibles: set[int] = set()
+    avisos: list[str] = []
+    for configurado in CASA_USUARIOS:
+        encontrados = por_primer_nombre.get(_primer_nombre(configurado), [])
+        if not encontrados:
+            avisos.append(f"No se encontró ningún usuario llamado «{configurado}» para los días en casa.")
+        elif len(encontrados) > 1:
+            avisos.append(
+                f"Hay {len(encontrados)} usuarios que empiezan por «{configurado}»; todos entran en el reparto de casa."
+            )
+        elegibles.update(encontrados)
+    return elegibles, avisos
+
+
 # ---------------------------------------------------------------------------
 # Estado en memoria
 # ---------------------------------------------------------------------------
@@ -94,8 +119,10 @@ class Estado:
     prohibidos: set[tuple[int, int]]            # pares restringidos, ambos sentidos
     festivos: set[date]
     registros: dict[tuple[int, date], str]      # (usuario, fecha) -> modalidad ya existente
-    capacidad_dia: int
+    capacidad_dia: int                          # personas en CASA por día
     casa_elegibles: set[int] | None = None      # quienes rotan días en casa (None = todos)
+    casa_por_semana: int = CASA_POR_SEMANA      # días CASA por semana de cada persona
+    lunes_casa: set[date] = field(default_factory=set)  # lunes donde SÍ se permite CASA (excepción a la regla 2)
     casa_usuario: dict[int, set[date]] = field(default_factory=lambda: defaultdict(set))
     casa_dia: dict[date, set[int]] = field(default_factory=lambda: defaultdict(set))
 
@@ -235,7 +262,7 @@ def planificar_semana(estado: Estado, lunes: date, dias_casa: list[date]) -> Non
             and cabe_en_dia(u, estado.casa_dia.get(d, ()), estado.capacidad_dia, estado.prohibidos)
         ]
         # CASA que ya tiene en la semana (p. ej. del mes anterior) cuentan para la cuota
-        cuotas[u] = min(max(0, CASA_POR_SEMANA - len(en_semana)), len(disponibles[u]))
+        cuotas[u] = min(max(0, estado.casa_por_semana - len(en_semana)), len(disponibles[u]))
 
     capacidad = sum(
         max(0, estado.capacidad_dia - len(estado.casa_dia.get(d, ()))) for d in dias_casa
@@ -247,6 +274,10 @@ def planificar_semana(estado: Estado, lunes: date, dias_casa: list[date]) -> Non
         patron = wd_semana[u] | {d.weekday() for d in combo}
         if combo and patron == patron_ant[u]:
             c += PESO_PATRON_REPETIDO
+        # Con 2 o más días CASA por semana, se prefiere separarlos (p. ej. mar y jue)
+        dias = sorted(patron)
+        seguidos = sum(1 for a, b in zip(dias, dias[1:]) if b - a == 1)
+        c += PESO_DIAS_CONSECUTIVOS * seguidos
         return c
 
     # Si hay restricciones que impiden cumplir las cuotas, se baja una cuota y se reintenta.
@@ -273,7 +304,11 @@ def construir_cronograma(estado, inicio, fin, nombres):
         laborales = [lunes + timedelta(days=i) for i in range(5)]
         # Reglas 3 y 4: sin fines de semana, sin festivos, y solo días del mes pedido
         dias_mes = [d for d in laborales if inicio <= d <= fin and d not in estado.festivos]
-        dias_casa = [d for d in dias_mes if d.weekday() != LUNES]  # regla 2
+        # Regla 2: el lunes es OFICINA, salvo los lunes habilitados expresamente
+        dias_casa = [
+            d for d in dias_mes
+            if d.weekday() != LUNES or d in estado.lunes_casa
+        ]
 
         planificar_semana(estado, lunes, dias_casa)
 
@@ -288,21 +323,21 @@ def construir_cronograma(estado, inicio, fin, nombres):
         if dias_casa:
             completa = inicio <= lunes and lunes + timedelta(days=4) <= fin
             domingo = lunes + timedelta(days=6)
-            # Con un solo cupo de CASA por día es normal que no alcance para todos:
+            # Si el cupo de CASA no alcanza para todos es normal que alguien quede corto:
             # se avisa una vez por semana, no una vez por persona.
             faltantes = []
             for u in estado.usuarios:
                 if u not in estado.casa_elegibles:
                     continue
                 total = sum(1 for d in estado.casa_usuario[u] if lunes <= d <= domingo)
-                if total < CASA_POR_SEMANA:
+                if total < estado.casa_por_semana:
                     faltantes.append((nombres[u], total))
             if faltantes:
                 nota = "" if completa else " (semana parcial: se completa al generar el mes contiguo)"
                 detalle = ", ".join(f"{nombre} ({total})" for nombre, total in faltantes)
                 advertencias.append(
                     f"Semana del {lunes:%Y-%m-%d}: {len(faltantes)} de {len(estado.casa_elegibles)} "
-                    f"personas con menos de {CASA_POR_SEMANA} día(s) CASA, con cupo de "
+                    f"personas con menos de {estado.casa_por_semana} día(s) CASA, con cupo de "
                     f"{estado.capacidad_dia} persona(s) en casa por día{nota}. {detalle}"
                 )
 
@@ -312,7 +347,7 @@ def construir_cronograma(estado, inicio, fin, nombres):
 
 
 # ---------------------------------------------------------------------------
-# Endpoint
+# Endpoint: generar el mes
 # ---------------------------------------------------------------------------
 # El frontend actual llama a /generar-mes-v2 (sin prefijo); también se publica
 # /cronograma/generar-mes-v2 para quien use la ruta con prefijo.
@@ -321,6 +356,10 @@ def construir_cronograma(estado, inicio, fin, nombres):
 def generar_mes_v2(
     mes: int,
     anio: int,
+    dias_casa: int = Query(CASA_POR_SEMANA, ge=0, le=5),
+    personas_por_dia: int | None = Query(None, ge=1),
+    lunes_casa: list[date] | None = Query(None),   # fechas de lunes específicos con CASA habilitado
+    todos_los_lunes: bool = False,                  # o todos los lunes del mes
     actor_id: int | None = None,
     db: Session = Depends(get_db),
     usuario_sesion: Usuario | None = Depends(usuario_actual_opcional),
@@ -348,23 +387,32 @@ def generar_mes_v2(
     nombres = {u.id: u.nombre for u in usuarios}
 
     # Quiénes rotan días en casa (el resto siempre queda en OFICINA)
-    por_primer_nombre = defaultdict(list)
-    for u in usuarios:
-        por_primer_nombre[_primer_nombre(u.nombre)].append(u.id)
-    elegibles: set[int] = set()
-    avisos_config: list[str] = []
-    for configurado in CASA_USUARIOS:
-        encontrados = por_primer_nombre.get(_primer_nombre(configurado), [])
-        if not encontrados:
-            avisos_config.append(f"No se encontró ningún usuario llamado «{configurado}» para los días en casa.")
-        elif len(encontrados) > 1:
-            avisos_config.append(
-                f"Hay {len(encontrados)} usuarios que empiezan por «{configurado}»; todos entran en el reparto de casa."
-            )
-        elegibles.update(encontrados)
+    elegibles, avisos_config = _elegibles_casa(usuarios)
+
+    # Personas en casa por día: lo pedido, limitado para que siempre quede alguien en OFICINA
+    solicitada = personas_por_dia if personas_por_dia is not None else MAX_CASA_POR_DIA
+    maxima = max(0, len(ids) - MIN_EN_OFICINA)
+    capacidad_dia = min(solicitada, maxima)
+    if solicitada > maxima:
+        avisos_config.append(
+            f"Se pidieron {solicitada} personas en casa por día, pero solo caben {maxima} "
+            f"para dejar al menos {MIN_EN_OFICINA} en oficina."
+        )
 
     inicio = date(anio, mes, 1)
     fin = date(anio, mes, calendar.monthrange(anio, mes)[1])
+
+    # Lunes en los que se permite CASA (excepción a la regla 2)
+    lunes_permitidos: set[date] = set()
+    if todos_los_lunes:
+        dias_del_mes = [inicio + timedelta(days=i) for i in range(fin.day)]
+        lunes_permitidos = {d for d in dias_del_mes if d.weekday() == LUNES}
+    for d in lunes_casa or []:
+        if d.weekday() != LUNES:
+            raise HTTPException(status_code=400, detail=f"{d:%Y-%m-%d} no es lunes.")
+        if not inicio <= d <= fin:
+            raise HTTPException(status_code=400, detail=f"{d:%Y-%m-%d} no pertenece a {mes:02d}/{anio}.")
+        lunes_permitidos.add(d)
 
     # Ventana que se carga: historial previo + semanas completas que tocan el mes
     lunes_inicial = inicio - timedelta(days=inicio.weekday())
@@ -388,6 +436,10 @@ def generar_mes_v2(
             dias_bloqueados.add(desde_cierre)
             desde_cierre += timedelta(days=1)
 
+    # Avisa si algún lunes habilitado no se puede usar
+    for d in sorted(lunes_permitidos & dias_bloqueados):
+        avisos_config.append(f"El lunes {d:%Y-%m-%d} es festivo o cierre de oficina; no se programa.")
+
     registros = {
         (u, f): m
         for u, f, m in db.query(Asistencia.usuario_id, Asistencia.fecha, Asistencia.modalidad)
@@ -405,8 +457,10 @@ def generar_mes_v2(
         prohibidos=prohibidos,
         festivos=dias_bloqueados,
         registros=registros,
-        capacidad_dia=max(0, min(MAX_CASA_POR_DIA, len(ids) - MIN_EN_OFICINA)),
+        capacidad_dia=capacidad_dia,
         casa_elegibles=elegibles,
+        casa_por_semana=dias_casa,
+        lunes_casa=lunes_permitidos,
     )
 
     nuevos, advertencias = construir_cronograma(estado, inicio, fin, nombres)
@@ -450,8 +504,148 @@ def generar_mes_v2(
         "mes": mes,
         "anio": anio,
         "registros_creados": len(nuevos),
+        "dias_casa_por_persona": dias_casa,
+        "personas_en_casa_por_dia": capacidad_dia,
         "usuarios_con_casa": sorted(nombres[i] for i in elegibles),
+        "lunes_con_casa": sorted(d.isoformat() for d in lunes_permitidos),
     }
     if advertencias:
         respuesta["advertencias"] = advertencias
     return respuesta
+
+
+# ---------------------------------------------------------------------------
+# Endpoint: editar un día
+# ---------------------------------------------------------------------------
+@router.put("/cronograma/asistencia")
+def editar_asistencia(
+    usuario_id: int,
+    fecha: date,
+    modalidad: str,
+    dias_casa: int = Query(CASA_POR_SEMANA, ge=0, le=5),
+    personas_por_dia: int | None = Query(None, ge=1),
+    actor_id: int | None = None,
+    db: Session = Depends(get_db),
+    usuario_sesion: Usuario | None = Depends(usuario_actual_opcional),
+):
+    """
+    Cambia la modalidad de una persona en un día, validando las mismas reglas.
+    Aquí SÍ se puede poner CASA en lunes (excepción manual a la regla 2).
+    """
+    modalidad = modalidad.upper()
+    if modalidad not in ("CASA", "OFICINA"):
+        raise HTTPException(status_code=400, detail="La modalidad debe ser CASA u OFICINA.")
+    if fecha.weekday() >= 5:  # regla 3
+        raise HTTPException(status_code=400, detail="No se programan fines de semana.")
+
+    if actor_id is not None:
+        if not usuario_sesion:
+            raise HTTPException(status_code=401, detail="Inicia sesión para registrar el responsable.")
+        if usuario_sesion.id != actor_id:
+            raise HTTPException(status_code=403, detail="El responsable no coincide con la sesión.")
+
+    usuarios = db.query(Usuario).order_by(Usuario.id).all()
+    nombres = {u.id: u.nombre for u in usuarios}
+    if usuario_id not in nombres:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    # Regla 4: festivos y cierres de oficina
+    hay_festivo = db.query(Festivo).filter(Festivo.fecha == fecha).first() is not None
+    hay_cierre = db.query(CierreOficina).filter(
+        CierreOficina.fecha_inicio <= fecha, CierreOficina.fecha_fin >= fecha
+    ).first() is not None
+    if hay_festivo or hay_cierre:
+        raise HTTPException(status_code=400, detail="Ese día es festivo o la oficina está cerrada.")
+
+    if modalidad == "CASA":
+        elegibles, _ = _elegibles_casa(usuarios)
+        if usuario_id not in elegibles:
+            raise HTTPException(status_code=400, detail=f"{nombres[usuario_id]} no tiene derecho a días en casa.")
+
+        # Reglas 7 y 8: cupo por día, siempre alguien en oficina
+        capacidad = min(personas_por_dia or MAX_CASA_POR_DIA, max(0, len(usuarios) - MIN_EN_OFICINA))
+        en_casa = {
+            u for (u,) in db.query(Asistencia.usuario_id)
+            .filter(
+                Asistencia.fecha == fecha,
+                Asistencia.modalidad == "CASA",
+                Asistencia.usuario_id != usuario_id,
+            )
+            .all()
+        }
+        if len(en_casa) >= capacidad:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Ese día ya está completo (máximo {capacidad} en casa). "
+                       "Pasa primero a OFICINA a quien esté en casa.",
+            )
+
+        # Regla 9: restricciones entre personas
+        restringidos = set()
+        for a, b in db.query(Restriccion.usuario1_id, Restriccion.usuario2_id).all():
+            if a == usuario_id:
+                restringidos.add(b)
+            elif b == usuario_id:
+                restringidos.add(a)
+        conflicto = restringidos & en_casa
+        if conflicto:
+            raise HTTPException(
+                status_code=409,
+                detail="Tiene restricción con quien ya está en casa ese día: "
+                       + ", ".join(nombres[c] for c in conflicto),
+            )
+
+        # Regla 5: cuota semanal de días CASA
+        lunes = fecha - timedelta(days=fecha.weekday())
+        en_semana = (
+            db.query(Asistencia)
+            .filter(
+                Asistencia.usuario_id == usuario_id,
+                Asistencia.modalidad == "CASA",
+                Asistencia.fecha >= lunes,
+                Asistencia.fecha <= lunes + timedelta(days=6),
+                Asistencia.fecha != fecha,
+            )
+            .count()
+        )
+        if en_semana >= dias_casa:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{nombres[usuario_id]} ya tiene {en_semana} día(s) en casa esa semana. "
+                       "Pasa primero uno a OFICINA.",
+            )
+
+    registro = (
+        db.query(Asistencia)
+        .filter(Asistencia.usuario_id == usuario_id, Asistencia.fecha == fecha)
+        .first()
+    )
+    anterior = registro.modalidad if registro else None
+    if registro:
+        registro.modalidad = modalidad
+    else:
+        db.add(Asistencia(usuario_id=usuario_id, fecha=fecha, modalidad=modalidad))
+
+    actor = db.query(Usuario).filter(Usuario.id == actor_id).first() if actor_id else None
+    db.add(
+        Auditoria(
+            actor_id=actor.id if actor else None,
+            actor_nombre=actor.nombre if actor else "Sistema",
+            accion="EDITAR",
+            entidad="asistencia",
+            detalle=f"{nombres[usuario_id]}: {anterior or 'sin registro'} -> {modalidad} el {fecha}.",
+        )
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Otro proceso modificó este día al mismo tiempo. Intenta de nuevo.")
+
+    return {
+        "mensaje": "Asistencia actualizada",
+        "usuario": nombres[usuario_id],
+        "fecha": fecha.isoformat(),
+        "modalidad_anterior": anterior,
+        "modalidad": modalidad,
+    }

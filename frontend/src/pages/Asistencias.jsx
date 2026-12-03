@@ -53,6 +53,10 @@ function GeneradorCronograma() {
   const hoy = new Date();
   const [mes, setMes] = useState(hoy.getMonth() + 1);
   const [anio, setAnio] = useState(hoy.getFullYear());
+  // Días en casa por persona (por semana). Ajusta el valor inicial al que usas hoy en el backend.
+  const [diasCasa, setDiasCasa] = useState(1);
+  // Personas que van a casa cada día. Vacío = no se envía y el backend usa su comportamiento actual.
+  const [personasPorDia, setPersonasPorDia] = useState("");
 
   const [accion, setAccion] = useState(null); // "generar" | "regenerar" | "eliminar" | null
   const [resultado, setResultado] = useState(null);
@@ -65,8 +69,16 @@ function GeneradorCronograma() {
   const [errorEdicion, setErrorEdicion] = useState("");
   const [guardando, setGuardando] = useState(false);
 
+  const [usuarios, setUsuarios] = useState([]);
+const [nuevoUsuarioId, setNuevoUsuarioId] = useState("");
+const [diasCasaNuevo, setDiasCasaNuevo] = useState(2);
+
   const ocupado = accion !== null;
   const anioValido = Number.isInteger(anio) && anio >= 2000 && anio <= 2100;
+  const diasCasaValido = Number.isInteger(diasCasa) && diasCasa >= 0 && diasCasa <= 5;
+  const personasPorDiaValido =
+    personasPorDia === "" || (Number.isInteger(Number(personasPorDia)) && Number(personasPorDia) >= 1);
+  const formularioValido = anioValido && diasCasaValido && personasPorDiaValido;
 
   const cargarVista = useCallback(async () => {
     try {
@@ -79,6 +91,11 @@ function GeneradorCronograma() {
   useEffect(() => {
     cargarVista();
   }, [cargarVista]);
+  useEffect(() => {
+  llamar("/usuarios")
+    .then(setUsuarios)
+    .catch((e) => setError(e.message));
+}, []);
 
   const ejecutar = async (nombre, tarea) => {
     setAccion(nombre);
@@ -95,7 +112,9 @@ function GeneradorCronograma() {
   };
 
   const generar = async () => {
-    const datos = await llamar("/generar-mes-v2", { mes, anio, actor_id: obtenerActorId() }, "POST");
+    const params = { mes, anio, dias_casa: diasCasa, actor_id: obtenerActorId() };
+    if (personasPorDia !== "") params.personas_por_dia = Number(personasPorDia);
+    const datos = await llamar("/generar-mes-v2", params, "POST");
     setResultado({
       titulo: `Cronograma de ${MESES[mes - 1].toLowerCase()} ${anio} generado`,
       detalle: `${datos.registros_creados} registros creados`,
@@ -129,7 +148,30 @@ function GeneradorCronograma() {
       await generar();
     });
   };
+const onAgregarPersona = () => {
+  const persona = usuarios.find((u) => String(u.id) === String(nuevoUsuarioId));
+  if (!persona) return;
 
+  ejecutar("agregar", async () => {
+    const datos = await llamar(
+      "/generar-usuario-mes",
+      {
+        usuario_id: persona.id,
+        mes,
+        anio,
+        dias_casa: diasCasaNuevo,
+        actor_id: obtenerActorId(),
+      },
+      "POST"
+    );
+    setNuevoUsuarioId("");
+    setResultado({
+      titulo: `${persona.nombre} agregado a ${MESES[mes - 1].toLowerCase()} ${anio}`,
+      detalle: `${datos.registros_creados} registros creados`,
+      advertencias: datos.advertencias ?? [],
+    });
+  });
+};
   // --- Editar o eliminar una asignación ------------------------------------
   useEffect(() => {
     setSeleccion(null);
@@ -188,6 +230,16 @@ function GeneradorCronograma() {
     return { fechas, usuarios, celdas };
   }, [asistencias, mes, anio]);
 
+  const disponibles = useMemo(() => {
+  const yaEstan = new Set(vista.usuarios.map(([id]) => id));
+  return usuarios
+    .filter((u) => !yaEstan.has(u.id))
+    .sort((a, b) => a.nombre.localeCompare(b.nombre));
+}, [usuarios, vista.usuarios]);
+
+const diasCasaNuevoValido =
+  Number.isInteger(diasCasaNuevo) && diasCasaNuevo >= 0 && diasCasaNuevo <= 5;
+
   const hayDatos = vista.fechas.length > 0;
 
   return (
@@ -223,11 +275,43 @@ function GeneradorCronograma() {
             />
           </label>
 
+          <label className="gen__campo">
+            Días en CASA por persona
+            <input
+              type="number"
+              min="0"
+              max="5"
+              value={diasCasa}
+              onChange={(e) => setDiasCasa(Number(e.target.value))}
+              disabled={ocupado}
+            />
+          </label>
+
+          <label className="gen__campo">
+            Personas en casa por día
+            <input
+              type="number"
+              min="1"
+              placeholder="Auto"
+              value={personasPorDia}
+              onChange={(e) => setPersonasPorDia(e.target.value)}
+              disabled={ocupado}
+            />
+          </label>
+
           <div className="gen__acciones">
-            <button className="gen__boton gen__boton--principal" onClick={onGenerar} disabled={ocupado || !anioValido}>
+            <button
+              className="gen__boton gen__boton--principal"
+              onClick={onGenerar}
+              disabled={ocupado || !formularioValido}
+            >
               {accion === "generar" ? "Generando…" : "Generar cronograma"}
             </button>
-            <button className="gen__boton" onClick={onRegenerar} disabled={ocupado || !anioValido}>
+            <button
+              className="gen__boton"
+              onClick={onRegenerar}
+              disabled={ocupado || !formularioValido}
+            >
               {accion === "regenerar" ? "Regenerando…" : "Borrar y regenerar"}
             </button>
             <button className="gen__boton gen__boton--peligro" onClick={onEliminar} disabled={ocupado || !anioValido}>
@@ -237,6 +321,12 @@ function GeneradorCronograma() {
         </div>
 
         {!anioValido && <p className="gen__mensaje gen__mensaje--error">El año debe estar entre 2000 y 2100.</p>}
+        {!diasCasaValido && (
+          <p className="gen__mensaje gen__mensaje--error">Los días en casa deben ser un número entero entre 0 y 5.</p>
+        )}
+        {!personasPorDiaValido && (
+          <p className="gen__mensaje gen__mensaje--error">Las personas en casa por día deben ser un número entero mayor o igual a 1.</p>
+        )}
         {error && <p className="gen__mensaje gen__mensaje--error" role="alert">{error}</p>}
 
         {resultado && (
@@ -327,6 +417,63 @@ function GeneradorCronograma() {
                 </tbody>
               </table>
             </div>
+            <div className="gen__editor" role="region" aria-label="Agregar persona">
+  <div className="gen__editor-titulo">
+    <strong>Agregar persona</strong>
+    <span>
+      Genera solo el cronograma de esta persona en {MESES[mes - 1].toLowerCase()} {anio}.
+      Los demás usuarios no se modifican.
+    </span>
+  </div>
+
+  {disponibles.length === 0 ? (
+    <p className="gen__vacio">Todos los usuarios ya tienen cronograma en este mes.</p>
+  ) : (
+    <div className="gen__formulario">
+      <label className="gen__campo">
+        Persona
+        <select
+          value={nuevoUsuarioId}
+          onChange={(e) => setNuevoUsuarioId(e.target.value)}
+          disabled={ocupado}
+        >
+          <option value="">Selecciona…</option>
+          {disponibles.map((u) => (
+            <option key={u.id} value={u.id}>{u.nombre}</option>
+          ))}
+        </select>
+      </label>
+
+      <label className="gen__campo">
+        Días en CASA
+        <input
+          type="number"
+          min="0"
+          max="5"
+          value={diasCasaNuevo}
+          onChange={(e) => setDiasCasaNuevo(Number(e.target.value))}
+          disabled={ocupado}
+        />
+      </label>
+
+      <div className="gen__acciones">
+        <button
+          className="gen__boton gen__boton--principal"
+          onClick={onAgregarPersona}
+          disabled={ocupado || !nuevoUsuarioId || !diasCasaNuevoValido}
+        >
+          {accion === "agregar" ? "Generando…" : "Generar para esta persona"}
+        </button>
+      </div>
+    </div>
+  )}
+
+  {!diasCasaNuevoValido && (
+    <p className="gen__mensaje gen__mensaje--error">
+      Los días en casa deben ser un número entero entre 0 y 5.
+    </p>
+  )}
+</div>
 
             {seleccion && (
               <div className="gen__editor" role="region" aria-label="Editar asignación">

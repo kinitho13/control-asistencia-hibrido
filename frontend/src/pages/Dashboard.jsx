@@ -481,6 +481,39 @@ function Dashboard({ usuario }) {
   const soloCasa = porUsuario.filter((p) => p.oficina === 0).length;
   const soloOficina = porUsuario.filter((p) => p.casa === 0).length;
 
+  // Lectura del mes: carga por persona, días llenos/libres y equidad.
+  const lectura = useMemo(() => {
+    const porDia = [...detalleDias.entries()].map(([dia, d]) => ({
+      dia,
+      oficina: d.oficina.length,
+    }));
+    const conOficina = porDia.filter((d) => d.oficina > 0);
+    const masLlenos = [...conOficina]
+      .sort((a, b) => b.oficina - a.oficina || a.dia - b.dia)
+      .slice(0, 3);
+    const masLibres = [...conOficina]
+      .sort((a, b) => a.oficina - b.oficina || a.dia - b.dia)
+      .slice(0, 3);
+    const cargas = porUsuario.map((p) => p.oficina);
+    const maxOficina = cargas.length ? Math.max(...cargas) : 0;
+    const minOficina = cargas.length ? Math.min(...cargas) : 0;
+    const mayorCarga = [...porUsuario]
+      .sort((a, b) => b.oficina - a.oficina || compararNombres(a.nombre, b.nombre))
+      .filter((p) => p.oficina > 0)
+      .slice(0, 5);
+    return { masLlenos, masLibres, mayorCarga, maxOficina, brecha: maxOficina - minOficina };
+  }, [detalleDias, porUsuario]);
+
+  const proximosFestivos = useMemo(() => {
+    const clave = (f) => f.anio * 10000 + (f.mes + 1) * 100 + f.dia;
+    const desdeHoy = hoyAnio * 10000 + (hoyMes + 1) * 100 + hoyDia;
+    return festivos
+      .map((f) => ({ ...partesFecha(f.fecha), descripcion: f.descripcion }))
+      .filter((f) => Number.isFinite(f.dia) && clave(f) >= desdeHoy)
+      .sort((a, b) => clave(a) - clave(b))
+      .slice(0, 4);
+  }, [festivos, hoyAnio, hoyMes, hoyDia]);
+
   // Personas que se pueden elegir en el filtro: usuarios activos y quien tenga asistencias en el mes.
   const opcionesPersonas = useMemo(() => {
     const mapa = new Map();
@@ -669,7 +702,7 @@ function Dashboard({ usuario }) {
     enlace.href = url;
     enlace.download = `asistencias-${anio}-${dosDigitos(mes + 1)}.csv`;
     enlace.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // ---------- Render ----------
@@ -806,223 +839,167 @@ function Dashboard({ usuario }) {
           </section>
 
           <div className="dashboard__cuerpo">
-            <section className="panel panel--personas" aria-labelledby="titulo-usuarios">
-              <div className="personas__encabezado">
-                <div>
-                  <h2 id="titulo-usuarios" className="panel__titulo">Por persona</h2>
-                  <p className="personas__meta">
-                    {porUsuario.length} {porUsuario.length === 1 ? "persona" : "personas"} con {total} asistencias en {MESES[mes].toLowerCase()}
-                    {promedioPorPersona > 0 && `, promedio de ${promedioPorPersona} días`}
-                  </p>
-                </div>
-                {sinAsignacion > 0 && (
-                  <button
-                    type="button"
-                    className="personas__alerta"
-                    title="Usuarios activos sin ninguna asignación en el periodo"
-                    aria-expanded={verSinAsignar}
-                    onClick={() => setVerSinAsignar((v) => !v)}
-                  >
-                    {sinAsignacion} sin asignación
-                  </button>
-                )}
-              </div>
-
-              {verSinAsignar && sinAsignacion > 0 && (
-                <p className="sin-asignar">
-                  <strong>Sin asignación:</strong> {nombresSinAsignar.join(", ")}
-                </p>
-              )}
-
-              {porUsuario.length > 0 && (
-                <div className="personas__herramientas">
-                  <input
-                    type="search"
-                    className="personas__buscar"
-                    placeholder="Buscar persona"
-                    aria-label="Buscar persona"
-                    value={busqueda}
-                    onChange={(e) => setBusqueda(e.target.value)}
-                  />
-                  <FiltroPersonas
-                    id="filtro-lista"
-                    opciones={opcionesPersonas}
-                    seleccion={personasSel}
-                    onChange={setPersonasSel}
-                  />
-                  <div className="segmentos" role="group" aria-label="Filtrar por modalidad">
-                    {FILTROS.map(({ valor, etiqueta }) => (
-                      <button
-                        type="button"
-                        key={valor}
-                        className={`segmento${filtro === valor ? " segmento--activo" : ""}`}
-                        aria-pressed={filtro === valor}
-                        onClick={() => setFiltro(valor)}
-                      >
-                        {etiqueta}
-                      </button>
-                    ))}
+            <div className="dashboard__principal">
+              <section className="panel panel--personas" aria-labelledby="titulo-usuarios">
+                <div className="personas__encabezado">
+                  <div>
+                    <h2 id="titulo-usuarios" className="panel__titulo">Por persona</h2>
+                    <p className="personas__meta">
+                      {porUsuario.length} {porUsuario.length === 1 ? "persona" : "personas"} con {total} asistencias en {MESES[mes].toLowerCase()}
+                      {promedioPorPersona > 0 && `, promedio de ${promedioPorPersona} días`}
+                    </p>
                   </div>
+                  {sinAsignacion > 0 && (
+                    <button
+                      type="button"
+                      className="personas__alerta"
+                      title="Usuarios activos sin ninguna asignación en el periodo"
+                      aria-expanded={verSinAsignar}
+                      onClick={() => setVerSinAsignar((v) => !v)}
+                    >
+                      {sinAsignacion} sin asignación
+                    </button>
+                  )}
                 </div>
-              )}
 
-              {personasFiltradas.length > 0 ? (
-                <ul className="personas">
-                  {personasFiltradas.map((p) => {
-                    const enCasa = formatearPorcentaje(p.casa, p.total);
-                    const enOficina = formatearPorcentaje(p.oficina, p.total);
-                    const volumen = maximoDiasPorPersona > 0
-                      ? (p.total / maximoDiasPorPersona) * 100
-                      : 0;
-                    const abierta = personaAbierta === p.id;
-                    const idDetalle = `detalle-${p.id}`;
-                    const etiquetaModalidad = p.oficina === 0 ? "Solo casa" : p.casa === 0 ? "Solo oficina" : null;
+                {verSinAsignar && sinAsignacion > 0 && (
+                  <p className="sin-asignar">
+                    <strong>Sin asignación:</strong> {nombresSinAsignar.join(", ")}
+                  </p>
+                )}
 
-                    return (
-                      <li className={`persona${abierta ? " persona--abierta" : ""}`} key={p.id}>
+                {porUsuario.length > 0 && (
+                  <div className="personas__herramientas">
+                    <input
+                      type="search"
+                      className="personas__buscar"
+                      placeholder="Buscar persona"
+                      aria-label="Buscar persona"
+                      value={busqueda}
+                      onChange={(e) => setBusqueda(e.target.value)}
+                    />
+                    <FiltroPersonas
+                      id="filtro-lista"
+                      opciones={opcionesPersonas}
+                      seleccion={personasSel}
+                      onChange={setPersonasSel}
+                    />
+                    <div className="segmentos" role="group" aria-label="Filtrar por modalidad">
+                      {FILTROS.map(({ valor, etiqueta }) => (
                         <button
                           type="button"
-                          className="persona__boton"
-                          onClick={() => alternarPersona(p.id)}
-                          aria-expanded={abierta}
-                          aria-controls={idDetalle}
+                          key={valor}
+                          className={`segmento${filtro === valor ? " segmento--activo" : ""}`}
+                          aria-pressed={filtro === valor}
+                          onClick={() => setFiltro(valor)}
                         >
-                          <span className="persona__avatar" aria-hidden="true">{iniciales(p.nombre)}</span>
-                          <span className="persona__detalle">
-                            <span className="persona__fila">
-                              <span className="persona__nombre" title={p.nombre}>{p.nombre}</span>
-                              <span className="persona__total">
-                                {p.total} {p.total === 1 ? "día" : "días"}
-                              </span>
-                            </span>
-                            <span
-                              className="barra barra--delgada"
-                              role="img"
-                              aria-label={`${p.nombre}: ${p.casa} días en casa y ${p.oficina} en oficina`}
-                            >
-                              <span className="barra__relleno" style={{ width: `${volumen}%` }}>
-                                <span className="barra__tramo barra__tramo--casa" style={{ width: `${enCasa}%` }} />
-                                <span className="barra__tramo barra__tramo--oficina" style={{ width: `${enOficina}%` }} />
-                              </span>
-                            </span>
-                            <span className="persona__cifras">
-                              <span className="persona__cifra">
-                                <span className="persona__punto persona__punto--casa" aria-hidden="true" />
-                                {p.casa} casa
-                              </span>
-                              <span className="persona__cifra">
-                                <span className="persona__punto persona__punto--oficina" aria-hidden="true" />
-                                {p.oficina} oficina
-                              </span>
-                              {etiquetaModalidad && <span className="persona__etiqueta">{etiquetaModalidad}</span>}
-                            </span>
-                          </span>
-                          <span className={`persona__flecha${abierta ? " persona__flecha--abierta" : ""}`} aria-hidden="true" />
+                          {etiqueta}
                         </button>
-
-                        {abierta && (
-                          <div className="persona__dias" id={idDetalle}>
-                            {[
-                              { modalidad: "CASA", etiqueta: "Días en casa", total: p.casa, clase: "casa" },
-                              { modalidad: "OFICINA", etiqueta: "Días en oficina", total: p.oficina, clase: "oficina" },
-                            ].map(({ modalidad, etiqueta, total: cantidad, clase }) => {
-                              const dias = p.dias.filter((d) => d.modalidad === modalidad);
-                              return (
-                                <div className="persona__grupo" key={modalidad}>
-                                  <p className="persona__grupo-titulo">
-                                    <span className={`persona__punto persona__punto--${clase}`} aria-hidden="true" />
-                                    {etiqueta} ({cantidad})
-                                  </p>
-                                  {dias.length > 0 ? (
-                                    <ul className="chips">
-                                      {dias.map(({ dia }) => (
-                                        <li
-                                          className={`chip chip--${clase}`}
-                                          key={`${modalidad}-${dia}`}
-                                          title={`${dia} de ${MESES[mes]} de ${anio}, ${diaSemana(dia)}`}
-                                        >
-                                          {dia}
-                                          <small>{diaSemana(dia)}</small>
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  ) : (
-                                    <p className="persona__grupo-vacio">Sin días en esta modalidad.</p>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              ) : (
-                <p className="vacio">
-                  {porUsuario.length > 0
-                    ? "Ninguna persona coincide con el filtro."
-                    : "No hay asistencias por persona en este periodo. Genera el cronograma del mes para verlas aquí."}
-                </p>
-              )}
-            </section>
-
-            <div className="dashboard__lado">
-              <div className="lado__fila">
-                <section className="panel panel--compacto panel--grafico" aria-labelledby="titulo-distribucion">
-                  <h2 id="titulo-distribucion" className="panel__titulo">Modalidad del mes</h2>
-                  {total > 0 ? (
-                    <div className="dona">
-                      <div className="dona__lienzo">
-                        <ResponsiveContainer width="100%" height="100%">
-                          <PieChart>
-                            <Pie
-                              data={distribucion}
-                              dataKey="total"
-                              nameKey="nombre"
-                              innerRadius="66%"
-                              outerRadius="94%"
-                              paddingAngle={4}
-                              stroke="none"
-                            >
-                              {distribucion.map((segmento) => (
-                                <Cell key={segmento.nombre} fill={segmento.color} />
-                              ))}
-                            </Pie>
-                            <Tooltip contentStyle={ESTILO_TOOLTIP} />
-                          </PieChart>
-                        </ResponsiveContainer>
-                        <div className="dona__centro">
-                          <strong>{total}</strong>
-                          <span>asistencias</span>
-                        </div>
-                      </div>
-                      <ul className="leyenda">
-                        <li><span className="muestra muestra--casa" /> Casa {casa} ({porcentajeCasa}%)</li>
-                        <li><span className="muestra muestra--oficina" /> Oficina {oficina} ({porcentajeOficina}%)</li>
-                      </ul>
+                      ))}
                     </div>
-                  ) : <p className="vacio">Sin asistencias este mes.</p>}
-                </section>
+                  </div>
+                )}
 
-                <section className="panel panel--compacto panel--grafico" aria-labelledby="titulo-semanal">
-                  <h2 id="titulo-semanal" className="panel__titulo">Por día de la semana</h2>
-                  {total > 0 ? (
-                    <div className="grafico__lienzo">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={distribucionSemanal} margin={{ top: 4, right: 4, left: -26, bottom: -6 }}>
-                          <CartesianGrid stroke="rgba(255,255,255,.09)" vertical={false} />
-                          <XAxis dataKey="dia" tick={EJE} axisLine={false} tickLine={false} />
-                          <YAxis allowDecimals={false} tick={EJE} axisLine={false} tickLine={false} width={34} />
-                          <Tooltip contentStyle={ESTILO_TOOLTIP} cursor={{ fill: "rgba(255,255,255,.05)" }} />
-                          <Bar dataKey="casa" name="Casa" stackId="a" fill={COLOR_CASA} />
-                          <Bar dataKey="oficina" name="Oficina" stackId="a" fill={COLOR_OFICINA} radius={[4, 4, 0, 0]} />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  ) : <p className="vacio">Sin datos para mostrar.</p>}
-                </section>
-              </div>
+                {personasFiltradas.length > 0 ? (
+                  <ul className="personas">
+                    {personasFiltradas.map((p) => {
+                      const enCasa = formatearPorcentaje(p.casa, p.total);
+                      const enOficina = formatearPorcentaje(p.oficina, p.total);
+                      const volumen = maximoDiasPorPersona > 0
+                        ? (p.total / maximoDiasPorPersona) * 100
+                        : 0;
+                      const abierta = personaAbierta === p.id;
+                      const idDetalle = `detalle-${p.id}`;
+                      const etiquetaModalidad = p.oficina === 0 ? "Solo casa" : p.casa === 0 ? "Solo oficina" : null;
+
+                      return (
+                        <li className={`persona${abierta ? " persona--abierta" : ""}`} key={p.id}>
+                          <button
+                            type="button"
+                            className="persona__boton"
+                            onClick={() => alternarPersona(p.id)}
+                            aria-expanded={abierta}
+                            aria-controls={idDetalle}
+                          >
+                            <span className="persona__avatar" aria-hidden="true">{iniciales(p.nombre)}</span>
+                            <span className="persona__detalle">
+                              <span className="persona__fila">
+                                <span className="persona__nombre" title={p.nombre}>{p.nombre}</span>
+                                <span className="persona__total">
+                                  {p.total} {p.total === 1 ? "día" : "días"}
+                                </span>
+                              </span>
+                              <span
+                                className="barra barra--delgada"
+                                role="img"
+                                aria-label={`${p.nombre}: ${p.casa} días en casa y ${p.oficina} en oficina`}
+                              >
+                                <span className="barra__relleno" style={{ width: `${volumen}%` }}>
+                                  <span className="barra__tramo barra__tramo--casa" style={{ width: `${enCasa}%` }} />
+                                  <span className="barra__tramo barra__tramo--oficina" style={{ width: `${enOficina}%` }} />
+                                </span>
+                              </span>
+                              <span className="persona__cifras">
+                                <span className="persona__cifra">
+                                  <span className="persona__punto persona__punto--casa" aria-hidden="true" />
+                                  {p.casa} casa
+                                </span>
+                                <span className="persona__cifra">
+                                  <span className="persona__punto persona__punto--oficina" aria-hidden="true" />
+                                  {p.oficina} oficina
+                                </span>
+                                {etiquetaModalidad && <span className="persona__etiqueta">{etiquetaModalidad}</span>}
+                              </span>
+                            </span>
+                            <span className={`persona__flecha${abierta ? " persona__flecha--abierta" : ""}`} aria-hidden="true" />
+                          </button>
+
+                          {abierta && (
+                            <div className="persona__dias" id={idDetalle}>
+                              {[
+                                { modalidad: "CASA", etiqueta: "Días en casa", total: p.casa, clase: "casa" },
+                                { modalidad: "OFICINA", etiqueta: "Días en oficina", total: p.oficina, clase: "oficina" },
+                              ].map(({ modalidad, etiqueta, total: cantidad, clase }) => {
+                                const dias = p.dias.filter((d) => d.modalidad === modalidad);
+                                return (
+                                  <div className="persona__grupo" key={modalidad}>
+                                    <p className="persona__grupo-titulo">
+                                      <span className={`persona__punto persona__punto--${clase}`} aria-hidden="true" />
+                                      {etiqueta} ({cantidad})
+                                    </p>
+                                    {dias.length > 0 ? (
+                                      <ul className="chips">
+                                        {dias.map(({ dia }) => (
+                                          <li
+                                            className={`chip chip--${clase}`}
+                                            key={`${modalidad}-${dia}`}
+                                            title={`${dia} de ${MESES[mes]} de ${anio}, ${diaSemana(dia)}`}
+                                          >
+                                            {dia}
+                                            <small>{diaSemana(dia)}</small>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    ) : (
+                                      <p className="persona__grupo-vacio">Sin días en esta modalidad.</p>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p className="vacio">
+                    {porUsuario.length > 0
+                      ? "Ninguna persona coincide con el filtro."
+                      : "No hay asistencias por persona en este periodo. Genera el cronograma del mes para verlas aquí."}
+                  </p>
+                )}
+              </section>
 
               <section className="panel" aria-labelledby="titulo-calendario">
                 <div className="calendario__encabezado">
@@ -1150,6 +1127,136 @@ function Dashboard({ usuario }) {
                     )}
                   </aside>
                 </div>
+              </section>
+            </div>
+
+            <div className="dashboard__lado">
+              <div className="lado__fila">
+                <section className="panel panel--compacto panel--grafico" aria-labelledby="titulo-distribucion">
+                  <h2 id="titulo-distribucion" className="panel__titulo">Modalidad del mes</h2>
+                  {total > 0 ? (
+                    <div className="dona">
+                      <div className="dona__lienzo">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                            <Pie
+                              data={distribucion}
+                              dataKey="total"
+                              nameKey="nombre"
+                              innerRadius="66%"
+                              outerRadius="94%"
+                              paddingAngle={4}
+                              stroke="none"
+                            >
+                              {distribucion.map((segmento) => (
+                                <Cell key={segmento.nombre} fill={segmento.color} />
+                              ))}
+                            </Pie>
+                            <Tooltip contentStyle={ESTILO_TOOLTIP} />
+                          </PieChart>
+                        </ResponsiveContainer>
+                        <div className="dona__centro">
+                          <strong>{total}</strong>
+                          <span>asistencias</span>
+                        </div>
+                      </div>
+                      <ul className="leyenda">
+                        <li><span className="muestra muestra--casa" /> Casa {casa} ({porcentajeCasa}%)</li>
+                        <li><span className="muestra muestra--oficina" /> Oficina {oficina} ({porcentajeOficina}%)</li>
+                      </ul>
+                    </div>
+                  ) : <p className="vacio">Sin asistencias este mes.</p>}
+                </section>
+
+                <section className="panel panel--compacto panel--grafico" aria-labelledby="titulo-semanal">
+                  <h2 id="titulo-semanal" className="panel__titulo">Por día de la semana</h2>
+                  {total > 0 ? (
+                    <div className="grafico__lienzo">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={distribucionSemanal} margin={{ top: 4, right: 4, left: -26, bottom: -6 }}>
+                          <CartesianGrid stroke="rgba(255,255,255,.09)" vertical={false} />
+                          <XAxis dataKey="dia" tick={EJE} axisLine={false} tickLine={false} />
+                          <YAxis allowDecimals={false} tick={EJE} axisLine={false} tickLine={false} width={34} />
+                          <Tooltip contentStyle={ESTILO_TOOLTIP} cursor={{ fill: "rgba(255,255,255,.05)" }} />
+                          <Bar dataKey="casa" name="Casa" stackId="a" fill={COLOR_CASA} />
+                          <Bar dataKey="oficina" name="Oficina" stackId="a" fill={COLOR_OFICINA} radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  ) : <p className="vacio">Sin datos para mostrar.</p>}
+                </section>
+              </div>
+
+              <section className="panel lectura" aria-labelledby="titulo-lectura">
+                <h2 id="titulo-lectura" className="panel__titulo">Lectura de {MESES[mes].toLowerCase()}</h2>
+                {total > 0 ? (
+                  <div className="lectura__rejilla">
+                    <div className="lectura__bloque">
+                      <p className="persona__grupo-titulo">Mayor carga en oficina</p>
+                      <ul className="lectura__lista">
+                        {lectura.mayorCarga.map((p) => (
+                          <li key={p.id} className="lectura__fila">
+                            <span className="nombres__texto" title={p.nombre}>{p.nombre}</span>
+                            <span className="lectura__barra" aria-hidden="true">
+                              <i style={{ width: `${(p.oficina / lectura.maxOficina) * 100}%` }} />
+                            </span>
+                            <span className="lectura__valor">{p.oficina}</span>
+                          </li>
+                        ))}
+                        {lectura.mayorCarga.length === 0 && <li className="persona__grupo-vacio">Nadie tiene días en oficina.</li>}
+                      </ul>
+                    </div>
+
+                    <div className="lectura__bloque">
+                      <p className="persona__grupo-titulo">Oficina por día</p>
+                      {[
+                        { etiqueta: "Más llena", dias: lectura.masLlenos },
+                        { etiqueta: "Más libre", dias: lectura.masLibres },
+                      ].map(({ etiqueta, dias }) => (
+                        <div className="lectura__dias" key={etiqueta}>
+                          <span className="lectura__rotulo">{etiqueta}</span>
+                          {dias.length > 0 ? dias.map((d) => (
+                            <button
+                              type="button"
+                              key={d.dia}
+                              className="chip chip--oficina lectura__chip"
+                              title={`${diaSemana(d.dia)} ${d.dia}: ${d.oficina} en oficina. Ver detalle`}
+                              onClick={() => setDiaSeleccionado(d.dia)}
+                            >
+                              {d.dia}<small>{d.oficina} pers.</small>
+                            </button>
+                          )) : <span className="persona__grupo-vacio">Sin datos</span>}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="lectura__bloque">
+                      <p className="persona__grupo-titulo">Equidad</p>
+                      <p className={`lectura__cifra${lectura.brecha > 2 ? " lectura__cifra--aviso" : ""}`}>
+                        {lectura.brecha} {lectura.brecha === 1 ? "día" : "días"}
+                      </p>
+                      <p className="lectura__texto">
+                        {lectura.brecha > 2
+                          ? "Diferencia alta entre quien más y quien menos va a la oficina. Revisa el reparto."
+                          : "La presencialidad está repartida de forma pareja."}
+                      </p>
+                    </div>
+
+                    <div className="lectura__bloque">
+                      <p className="persona__grupo-titulo">Próximos festivos</p>
+                      {proximosFestivos.length > 0 ? (
+                        <ul className="lectura__lista">
+                          {proximosFestivos.map((f) => (
+                            <li key={`${f.anio}-${f.mes}-${f.dia}`} className="lectura__festivo">
+                              <strong>{f.dia} {MESES[f.mes].slice(0, 3)}{f.anio !== hoyAnio ? ` ${f.anio}` : ""}</strong>
+                              <span title={f.descripcion}>{f.descripcion}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : <p className="persona__grupo-vacio">No hay festivos próximos registrados.</p>}
+                    </div>
+                  </div>
+                ) : <p className="vacio">Sin asistencias este mes. Genera el cronograma para ver la lectura.</p>}
               </section>
 
               <section className="panel panel--compacto panel--grafico panel--ancho" aria-labelledby="titulo-tendencia">
@@ -1361,7 +1468,8 @@ const estilos = `
 /* ---------- Cuerpo ---------- */
 .dashboard__cuerpo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 12px; align-items: start; }
 
-.panel--personas { display: flex; flex-direction: column; position: sticky; top: 0; z-index: 2; max-height: calc(100dvh - 32px); }
+.dashboard__principal { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.panel--personas { display: flex; flex-direction: column; }
 
 .personas__encabezado { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 6px 12px; margin-bottom: 8px; }
 .personas__encabezado .panel__titulo { margin-bottom: 2px; }
@@ -1416,6 +1524,7 @@ const estilos = `
   padding: 0 4px 0 0;
   flex: 1 1 auto;
   min-height: 0;
+  max-height: 360px;
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
@@ -1578,8 +1687,29 @@ const estilos = `
 .nombres__avatar { width: 20px; height: 20px; border-radius: 6px; font-size: 0.55rem; }
 .nombres__texto { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e2e8f0; font-size: 0.78rem; }
 
+/* ---------- Lectura del mes ---------- */
+.lectura__rejilla { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 18px; }
+.lectura__bloque { min-width: 0; }
+.lectura__bloque .persona__grupo-titulo { margin-top: 0; }
+.lectura__lista { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.lectura__fila { display: grid; grid-template-columns: minmax(0, 1fr) 70px 22px; align-items: center; gap: 8px; }
+.lectura__barra { height: 6px; overflow: hidden; border-radius: 99px; background: rgba(255, 255, 255, 0.1); }
+.lectura__barra i { display: block; height: 100%; background: var(--oficina); }
+.lectura__valor { color: #e2e8f0; font-size: 0.74rem; font-variant-numeric: tabular-nums; text-align: right; }
+.lectura__dias { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; margin-bottom: 6px; }
+.lectura__rotulo { width: 74px; color: var(--tinta-suave); font-size: 0.7rem; }
+.lectura__chip { cursor: pointer; font-family: inherit; }
+.lectura__chip:hover { border-color: rgba(147, 197, 253, 0.7); }
+.lectura__cifra { margin: 2px 0 4px; color: var(--casa); font-size: 1.35rem; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.lectura__cifra--aviso { color: var(--aviso); }
+.lectura__texto { margin: 0; color: var(--tinta-suave); font-size: 0.74rem; line-height: 1.45; }
+.lectura__festivo { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 0.76rem; }
+.lectura__festivo strong { flex: 0 0 auto; min-width: 54px; color: var(--aviso); font-variant-numeric: tabular-nums; }
+.lectura__festivo span { min-width: 0; overflow: hidden; color: #e2e8f0; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) { .lectura__rejilla { grid-template-columns: minmax(0, 1fr); } }
+
 /* ---------- Adaptación ---------- */
-@media (max-width: 1280px) {
+@media (max-width: 1500px) {
   .calendario { grid-template-columns: minmax(0, 1fr); }
   .detalle-dia { max-height: none; }
 }

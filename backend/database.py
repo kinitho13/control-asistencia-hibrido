@@ -1,10 +1,11 @@
+
 import os
 
 from sqlalchemy import create_engine
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql+psycopg2://admin:admin123@localhost:5432/asistencia"
+    "postgresql+psycopg2://admin:admin123@localhost:5433/asistencia"
 )
 
 if DATABASE_URL.startswith("postgresql://"):
@@ -14,7 +15,6 @@ if DATABASE_URL.startswith("postgresql://"):
         1
     )
 
-# Configuración de pool de conexiones para producción
 engine = create_engine(
     DATABASE_URL,
     pool_size=10,

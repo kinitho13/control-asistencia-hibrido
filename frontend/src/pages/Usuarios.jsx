@@ -96,13 +96,19 @@ function Usuarios() {
     try {
       setGuardando(true);
 
-      const params = new URLSearchParams({ nombre: limpio, actor_id: obtenerActorId() });
-      if (loginLimpio) {
-        params.set("usuario", loginLimpio);
-        params.set("password", passwordLogin);
-        params.set("rol", rolNuevo);
-      }
-      const res = await apiFetch(`/usuarios?${params}`, { method: "POST" });
+      const res = await apiFetch("/usuarios", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    nombre: limpio,
+    usuario: loginLimpio || null,
+    password: passwordLogin || null,
+    rol: rolNuevo,
+    actor_id: obtenerActorId(),
+  }),
+});
 
       if (!res.ok) {
         setAviso({ tipo: "error", texto: await leerError(res, "No se pudo crear el usuario.") });
@@ -153,8 +159,14 @@ function Usuarios() {
     try {
       setGuardando(true);
 
-      const params = new URLSearchParams({ nombre: limpio, actor_id: obtenerActorId() });
-      const res = await apiFetch(`/usuarios/${id}?${params}`, { method: "PUT" });
+      const params = new URLSearchParams({
+  nombre: limpio,
+  actor_id: obtenerActorId(),
+});
+
+const res = await apiFetch(`/usuarios/${id}?${params}`, {
+  method: "PUT",
+});
 
       if (!res.ok) {
         setAviso({ tipo: "error", texto: await leerError(res, "No se pudo actualizar el usuario.") });
@@ -237,7 +249,7 @@ function Usuarios() {
           </label>
 
           <label className="campo">
-            <span>Contraseña (mínimo 6 caracteres)</span>
+            <span>Contraseña (mínimo 12 caracteres)</span>
             <input
               type="password"
               value={passwordLogin}
